@@ -384,7 +384,7 @@ class UserTemplate:
 
     def __rotvec(self, qa, qb):
         # rotation from qa to qb, in qa's body frame (same math as __calculate_error_rot)
-        e = self.__quat_mul([-qa[0], -qa[1], -qa[2], qa[3]], qb)
+        e = self.__multiply_quats([-qa[0], -qa[1], -qa[2], qa[3]], qb)
         if e[3] < 0:
             e = [-c for c in e]
         s = math.sqrt(e[0]**2 + e[1]**2 + e[2]**2)
@@ -425,7 +425,7 @@ class UserTemplate:
 
         # TEST 2: force along body +X, now that the ball is yawed
         p0, q0, _, _ = self.__snapshot()
-        predicted = self.__rotate_vec(q0, [1.0, 0.0, 0.0])   # where body +X points in the world
+        predicted = self.__rotate_vector(q0, [1.0, 0.0, 0.0])   # where body +X points in the world
         mid = self.__pulse([0.1, 0.0, 0.0], [0.0, 0.0, 0.0], 2.0)
         p1, _, _, _ = self.__snapshot()
         disp = [p1[i] - p0[i] for i in range(3)]
@@ -436,7 +436,7 @@ class UserTemplate:
 
         # TEST 3: torque about body +X while yawed (tells us the frame of twist.angular)
         _, q0, _, _ = self.__snapshot()
-        predicted = self.__rotate_vec(q0, [1.0, 0.0, 0.0])
+        predicted = self.__rotate_vector(q0, [1.0, 0.0, 0.0])
         mid = self.__pulse([0.0, 0.0, 0.0], [0.01, 0.0, 0.0], 1.0)
         rospy.loginfo('PROBE T3 body+X axis in world = %s', [round(c, 3) for c in predicted])
         rospy.loginfo('PROBE T3 angvel at peak       = %s', mid[3])
@@ -486,17 +486,17 @@ class UserTemplate:
     move_timeout = 60.0
 
     #helperssss 
-    def __quat_mul(self, a, b):
+    def __multiply_quats(self, a, b):
         #same procedure as the one i had in rot calc
         return [a[3]*b[0] + a[0]*b[3] + a[1]*b[2] - a[2]*b[1],
                 a[3]*b[1] - a[0]*b[2] + a[1]*b[3] + a[2]*b[0],
                 a[3]*b[2] + a[0]*b[1] - a[1]*b[0] + a[2]*b[3],
                 a[3]*b[3] - a[0]*b[0] - a[1]*b[1] - a[2]*b[2]]
 
-    def __rotate_vec(self, q, v):
+    def __rotate_vector(self, q, v):
         #to rotate a vector by a quat you gotta "sandwihc"
         q_conj = [-q[0], -q[1], -q[2], q[3]]
-        return self.__quat_mul(self.__quat_mul(q, [v[0], v[1], v[2], 0.0]), q_conj)[:3]
+        return self.__multiply_quats(self.__multiply_quats(q, [v[0], v[1], v[2], 0.0]), q_conj)[:3]
 
     def __clamp_vec(self, v, limit):
         n = math.sqrt(v[0]**2 + v[1]**2 + v[2]**2)
@@ -628,7 +628,7 @@ class UserTemplate:
             self.p_term_pos * error_pos[1] - self.d_term_pos * current_velocity.y,
             self.p_term_pos * error_pos[2] - self.d_term_pos * current_velocity.z]
 
-        applicable_force = self.__rotate_vec([-current_orientation.x, -current_orientation.y, -current_orientation.z, current_orientation.w], force)
+        applicable_force = self.__rotate_vector([-current_orientation.x, -current_orientation.y, -current_orientation.z, current_orientation.w], force)
 
         return self.__clamp_vec(applicable_force, self.max_force)       
 
