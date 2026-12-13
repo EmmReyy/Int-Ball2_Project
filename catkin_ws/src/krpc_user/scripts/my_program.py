@@ -533,7 +533,7 @@ class UserTemplate:
         return safe_val
 
     def __torque_clamp(self, val):
-
+        #limit how much can i rotate oui oui
         safe_val = self.max_torque if (val > self.max_torque) else (-self.max_torque if (val < -self.max_torque) else val)
 
         return safe_val
@@ -623,11 +623,13 @@ class UserTemplate:
         error_pos = self.__calcluate_error_pos(target)
         current_velocity = self.current_velocity
         current_orientation = self. current_orientation
-        
+
+        #this follows the formula for our PD controller
         force = [self.p_term_pos * error_pos[0] - self.d_term_pos * current_velocity.x,
             self.p_term_pos * error_pos[1] - self.d_term_pos * current_velocity.y,
             self.p_term_pos * error_pos[2] - self.d_term_pos * current_velocity.z]
 
+        #this is the force we push into the ball, world frame vector to body frame
         applicable_force = self.__rotate_vector([-current_orientation.x, -current_orientation.y, -current_orientation.z, current_orientation.w], force)
 
         return self.__clamp_vec(applicable_force, self.max_force)       
@@ -685,6 +687,7 @@ class UserTemplate:
             error_pos = self.__calcluate_error_pos(target)
             error_rot = self.__calculate_error_rot(target)
 
+            #push along with the magnitudes of the vector, since wrnech require force not a vector
             error_pos_mag = math.sqrt(error_pos[0]**2 + error_pos[1]**2 + error_pos[2]**2)
 
             error_rot_mag = math.sqrt(error_rot[0]**2 + error_rot[1]**2 + error_rot[2]**2)
@@ -696,12 +699,13 @@ class UserTemplate:
             if (error_pos_mag < self.pos_tolerance and error_rot_mag < self.rot_tolerance and velocity_n < self.velocity_tolerance and angular_velocity_n < self.angular_velocity_tolerance):
                 return True
 
-            #idk what the hell this is for. ig i might need it??????? im kms    
-            #self.__wrench_it(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            #make sure to stop. idk if helps   
+            self.__wrench_it(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
             self.__move_bot(target)
 
             o = self.current_orientation
 
+            #for debuggin
             rospy.loginfo(
                 'NAV p=%s q=%s | TARGET p=%s q=%s | POS ERR=%s | ROT ERR=%s',
                 [self.current_position.x, self.current_position.y, self.current_position.z],
