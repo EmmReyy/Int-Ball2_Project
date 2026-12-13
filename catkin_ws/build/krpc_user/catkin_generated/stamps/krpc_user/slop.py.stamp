@@ -1,5 +1,21 @@
 #!/usr/bin/python3
 # -*- coding:utf-8 -*-
+ 
+#======================================================
+# AI GENERATED HEAP OF CACA
+#======================================================
+'''
+i came to a realization that most if not all participants of the krpc will use generative ai. i had claude and gpt make their
+own submissions, as a benchmark or a comparison to our code. to be fair to the ais, i did my best to produce the best outcome
+after an afternoon of going back and forth between the models, this is the best they came up with. i am pleased to report 
+that ai is still slop.
+
+our superior program does not rely on the ctl/command but rather, our own movement method using torque and force.
+'''
+
+
+
+
 """Kibo-RPC 7th - Int-Ball2 mission program (competition version).
 
 How the score works (Rulebook 2.3, Manual 4.3):
