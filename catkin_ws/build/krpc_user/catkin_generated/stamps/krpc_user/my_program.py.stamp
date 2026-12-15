@@ -33,6 +33,12 @@ class UserTemplate:
         self.current_orientation = None
         self.current_angular_velocity = None
         self.current_velocity = None
+
+        self.ctl_type = None
+        self.last_nav_time = None
+        self.nav_status = None
+        self.status_sub = rospy.Subscriber('/ctl/status', CtlStatus, self.__status_callback, queue_size=1)
+
         self.navigation_sub = rospy.Subscriber('/sensor_fusion/navigation',Navigation,self.__nav_callback,queue_size=1)
 
         self.__subscriber_start = rospy.Subscriber('/ib2_user/start', UserLogic, self.__callback_start)
@@ -42,6 +48,11 @@ class UserTemplate:
         self.__started = False
         self.__action_active = False
         rospy.set_param('/ib2_user/ready', True)
+
+    def __status_callback(self, msg):
+        if msg.type.type != self.ctl_type:
+            rospy.loginfo('ctl status type: %s -> %d', self.ctl_type, msg.type.type)
+        self.ctl_type = msg.type.type
 
     def __notify_mission_start(self):
         rospy.wait_for_service('/event/mission_start')
@@ -253,6 +264,8 @@ class UserTemplate:
         self.current_angular_velocity = msg.twist.angular
         self.current_orientation = msg.pose.pose.orientation
         self.current_position = msg.pose.pose.position
+        self.last_nav_time = rospy.get_time()
+        self.nav_status = msg.status
 
     def __held_karp_approach(self, distances, goal_costs):
 
@@ -384,7 +397,7 @@ class UserTemplate:
 
     def __rotvec(self, qa, qb):
         # rotation from qa to qb, in qa's body frame (same math as __calculate_error_rot)
-        e = self.__quat_mul([-qa[0], -qa[1], -qa[2], qa[3]], qb)
+        e = self.__multiply_quats([-qa[0], -qa[1], -qa[2], qa[3]], qb)
         if e[3] < 0:
             e = [-c for c in e]
         s = math.sqrt(e[0]**2 + e[1]**2 + e[2]**2)
@@ -406,7 +419,7 @@ class UserTemplate:
                 rate.sleep()
             if mid is None:
                 mid = self.__snapshot()
-        self.__wrench_it(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        #self.__wrench_it(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
         rospy.sleep(1.0)
         return mid
 
@@ -425,7 +438,7 @@ class UserTemplate:
 
         # TEST 2: force along body +X, now that the ball is yawed
         p0, q0, _, _ = self.__snapshot()
-        predicted = self.__rotate_vec(q0, [1.0, 0.0, 0.0])   # where body +X points in the world
+        predicted = self.__rotate_vector(q0, [1.0, 0.0, 0.0])   # where body +X points in the world
         mid = self.__pulse([0.1, 0.0, 0.0], [0.0, 0.0, 0.0], 2.0)
         p1, _, _, _ = self.__snapshot()
         disp = [p1[i] - p0[i] for i in range(3)]
@@ -436,10 +449,21 @@ class UserTemplate:
 
         # TEST 3: torque about body +X while yawed (tells us the frame of twist.angular)
         _, q0, _, _ = self.__snapshot()
-        predicted = self.__rotate_vec(q0, [1.0, 0.0, 0.0])
+        predicted = self.__rotate_vector(q0, [1.0, 0.0, 0.0])
         mid = self.__pulse([0.0, 0.0, 0.0], [0.01, 0.0, 0.0], 1.0)
         rospy.loginfo('PROBE T3 body+X axis in world = %s', [round(c, 3) for c in predicted])
         rospy.loginfo('PROBE T3 angvel at peak       = %s', mid[3])
+
+        # TEST 4: does saturation keep the DIRECTION of the force?
+        p0, q0, _, _ = self.__snapshot()
+        self.__pulse([0.8, 0.4, 0.0], [0.0, 0.0, 0.0], 2.0)
+        p1, _, _, _ = self.__snapshot()
+        disp = [p1[i] - p0[i] for i in range(3)]
+        d_body = self.__rotate_vector([-q0[0], -q0[1], -q0[2], q0[3]], disp)
+        rospy.loginfo('PROBE T4 asked %.1f deg, got %.1f deg (body), |d|=%.3f m',
+                      math.degrees(math.atan2(0.4, 0.8)),
+                      math.degrees(math.atan2(d_body[1], d_body[0])),
+                      math.sqrt(sum(c * c for c in disp)))
 
         for f in (0.1, 0.2, 0.4, 0.8):
             p0, _, _, _ = self.__snapshot()
@@ -447,6 +471,32 @@ class UserTemplate:
             p1, _, _, _ = self.__snapshot()
             d = math.sqrt(sum((p1[i] - p0[i]) ** 2 for i in range(3)))
             rospy.loginfo('PROBE SWEEP F=%.2f N |d|=%.3f m -> m_eff=%.2f kg', f, d, f * 4.0 / d)    
+
+    #ELVIS: if you need to check the max force use this oui oui
+    def __probe_caps(self):
+        while self.current_position is None and not rospy.is_shutdown():
+            rospy.sleep(0.1)
+        s, t = 1.0 / math.sqrt(2.0), 1.0 / math.sqrt(3.0)
+        dirs = [(1, 0, 0), (0, 1, 0), (0, 0, 1), (s, s, 0), (s, 0, s), (0, s, s), (t, t, t)]
+        for r in (0.10, 0.14):
+            for u in dirs:
+                p0, q0, _, _ = self.__snapshot()
+                self.__pulse([r * u[0], r * u[1], r * u[2]], [0.0, 0.0, 0.0], 2.0)
+                p1, _, _, _ = self.__snapshot()
+                d = self.__rotate_vector([-q0[0], -q0[1], -q0[2], q0[3]], [p1[i] - p0[i] for i in range(3)])
+                n = math.sqrt(d[0] ** 2 + d[1] ** 2 + d[2] ** 2)
+                cos_a = (d[0] * u[0] + d[1] * u[1] + d[2] * u[2]) / max(n, 1e-9)
+                rospy.loginfo('PROBE REGION asked %.2f N dir=(%.2f %.2f %.2f): got %.3f N, %.0f deg off',
+                              r, u[0], u[1], u[2], n * 3.6 / 4.0,
+                              math.degrees(math.acos(max(-1.0, min(1.0, cos_a)))))
+                self.__pulse([-r * u[0], -r * u[1], -r * u[2]], [0.0, 0.0, 0.0], 2.0)  # fly back
+
+        for tq in (0.01, 0.02, 0.03, 0.04):
+            _, q0, _, _ = self.__snapshot()
+            self.__pulse([0.0, 0.0, 0.0], [0.0, 0.0, tq], 1.0)
+            _, q1, _, _ = self.__snapshot()
+            rospy.loginfo('PROBE TSWEEP tau=%.2f N*m rotated %.1f deg (linear would be %.1f)',
+                          tq, math.degrees(self.__rotvec(q0, q1)[2]), 34.0 * tq / 0.01)
 
 #==============================MOVEMENT====================================================
 
@@ -467,8 +517,8 @@ class UserTemplate:
     #the values too sensitive, calibrate further, kys
     #SHOUT OUT ANNN
     #2.0 * math.sqrt(1 * kp)  
-    p_term_pos = 0.1
-    d_term_pos = 1.2
+    p_term_pos = 0.3
+    d_term_pos = 1.9
  
     p_term_rot = 0.3
     d_term_rot = 0.3
@@ -476,8 +526,8 @@ class UserTemplate:
     pos_tolerance = 0.07
     rot_tolerance = 0.1
 
-    max_force = 2
-    max_torque = 2
+    max_force = 0.12    
+    max_torque = 0.015
 
     velocity_tolerance = .03
     angular_velocity_tolerance = 0.03
@@ -485,18 +535,28 @@ class UserTemplate:
     #sometimes it no go when should go, if that case, stop going
     move_timeout = 60.0
 
+
+    #new shit, under investigation
+    max_linear_speed = 0.30
+    braking_accel = 0.012
+    velocity_gain = 8.0
+
+    max_angular_speed = 0.30
+    rot_braking_accel = 0.08
+    rot_velocity_gain = 0.10
+
     #helperssss 
-    def __quat_mul(self, a, b):
+    def __multiply_quats(self, a, b):
         #same procedure as the one i had in rot calc
         return [a[3]*b[0] + a[0]*b[3] + a[1]*b[2] - a[2]*b[1],
                 a[3]*b[1] - a[0]*b[2] + a[1]*b[3] + a[2]*b[0],
                 a[3]*b[2] + a[0]*b[1] - a[1]*b[0] + a[2]*b[3],
                 a[3]*b[3] - a[0]*b[0] - a[1]*b[1] - a[2]*b[2]]
 
-    def __rotate_vec(self, q, v):
+    def __rotate_vector(self, q, v):
         #to rotate a vector by a quat you gotta "sandwihc"
         q_conj = [-q[0], -q[1], -q[2], q[3]]
-        return self.__quat_mul(self.__quat_mul(q, [v[0], v[1], v[2], 0.0]), q_conj)[:3]
+        return self.__multiply_quats(self.__multiply_quats(q, [v[0], v[1], v[2], 0.0]), q_conj)[:3]
 
     def __clamp_vec(self, v, limit):
         n = math.sqrt(v[0]**2 + v[1]**2 + v[2]**2)
@@ -533,7 +593,7 @@ class UserTemplate:
         return safe_val
 
     def __torque_clamp(self, val):
-
+        #limit how much can i rotate oui oui
         safe_val = self.max_torque if (val > self.max_torque) else (-self.max_torque if (val < -self.max_torque) else val)
 
         return safe_val
@@ -588,7 +648,7 @@ class UserTemplate:
         #ROS publishes quats normalized so we gotta normalize too
         norm = math.sqrt(quat_prod[0]**2 + quat_prod[1]**2 + quat_prod[2]**2 + quat_prod[3]**2)
 
-        #haha divide by zero error found. fuck me
+        #at some point it might as well be 0
         if norm < 1e-8:
             return [0.0, 0.0, 0.0]
 
@@ -601,7 +661,7 @@ class UserTemplate:
             for i in range (0, len(quat_prod)):
                 quat_prod[i] = -quat_prod[i]
 
-        #gets the  
+        #gets the half angle of the quat (cuz we multiply it again against the congate)
         half_sin = math.sqrt(quat_prod[0]**2 + quat_prod[1]**2 + quat_prod[2]**2)
 
         #avoid the floating point error by constraining the value
@@ -618,30 +678,89 @@ class UserTemplate:
         return [angle * quat_prod[0] / half_sin, angle * quat_prod[1] / half_sin, angle * quat_prod[2] / half_sin]
 
     def __calculate_trans_force(self, target):
-
-        force = []
         error_pos = self.__calcluate_error_pos(target)
-        current_velocity = self.current_velocity
-        current_orientation = self. current_orientation
-        
-        force = [self.p_term_pos * error_pos[0] - self.d_term_pos * current_velocity.x,
-            self.p_term_pos * error_pos[1] - self.d_term_pos * current_velocity.y,
-            self.p_term_pos * error_pos[2] - self.d_term_pos * current_velocity.z]
 
-        applicable_force = self.__rotate_vec([-current_orientation.x, -current_orientation.y, -current_orientation.z, current_orientation.w], force)
+        distance = math.sqrt(sum(v*v for v in error_pos))
 
-        return self.__clamp_vec(applicable_force, self.max_force)       
+        if distance > 1e-6:
+            desired_speed = min(
+                self.max_linear_speed,
+                math.sqrt(2.0 * self.braking_accel * distance)
+            )
+
+            desired_velocity = [
+                v * desired_speed / distance for v in error_pos
+            ]
+        else:
+            desired_velocity = [0.0, 0.0, 0.0]
+
+        velocity_error = [
+            desired_velocity[0] - self.current_velocity.x,
+            desired_velocity[1] - self.current_velocity.y,
+            desired_velocity[2] - self.current_velocity.z
+        ]
+
+        force = [
+            self.velocity_gain * velocity_error[0],
+            self.velocity_gain * velocity_error[1],
+            self.velocity_gain * velocity_error[2]
+        ]
+
+        current_orientation = self.current_orientation
+
+        applicable_force = self.__rotate_vector(
+            [-current_orientation.x, -current_orientation.y,
+            -current_orientation.z, current_orientation.w],
+            force
+        )
+
+        return self.__clamp_vec(applicable_force, self.max_force)
+
+    #possibly can be replaced to a simpler controller schem
+    '''
+    def __calculate_rot_torque(self, target):
+        error_rot = self.__calculate_error_rot(target)
+        w = self.current_angular_velocity
+        torque = [self.p_term_rot * error_rot[0] - self.d_term_rot * w.x,
+                  self.p_term_rot * error_rot[1] - self.d_term_rot * w.y,
+                  self.p_term_rot * error_rot[2] - self.d_term_rot * w.z]
+        return self.__clamp_vec(torque, self.max_torque)
+    '''
 
     def __calculate_rot_torque(self, target):
-        torque = []
         error_rot = self.__calculate_error_rot(target)
-        
-        torque.append(self.__torque_clamp(self.p_term_rot * error_rot[0] - self.d_term_rot * self.current_angular_velocity.x))
-        torque.append(self.__torque_clamp(self.p_term_rot * error_rot[1] - self.d_term_rot * self.current_angular_velocity.y))
-        torque.append(self.__torque_clamp(self.p_term_rot * error_rot[2] - self.d_term_rot * self.current_angular_velocity.z))
-        
-        return torque
 
+        angle = math.sqrt(sum(v*v for v in error_rot))
+        w = self.current_angular_velocity
+
+        angle_to_go = max(0.0, angle - self.rot_tolerance)
+
+        if angle > 1e-6 and angle_to_go > 0.0:
+            desired_speed = min(
+                self.max_angular_speed,
+                math.sqrt(2.0 * self.rot_braking_accel * angle_to_go)
+            )
+
+            desired_angular_velocity = [
+                v * desired_speed / angle for v in error_rot
+            ]
+        else:
+            desired_angular_velocity = [0.0, 0.0, 0.0]
+
+        angular_velocity_error = [
+            desired_angular_velocity[0] - w.x,
+            desired_angular_velocity[1] - w.y,
+            desired_angular_velocity[2] - w.z
+        ]
+
+        torque = [
+            self.rot_velocity_gain * angular_velocity_error[0],
+            self.rot_velocity_gain * angular_velocity_error[1],
+            self.rot_velocity_gain * angular_velocity_error[2]
+        ]
+
+        return self.__clamp_vec(torque, self.max_torque)
+        
     def __move_bot(self, target):
         force = self.__calculate_trans_force(target)
         torque = self.__calculate_rot_torque(target)
@@ -685,6 +804,7 @@ class UserTemplate:
             error_pos = self.__calcluate_error_pos(target)
             error_rot = self.__calculate_error_rot(target)
 
+            #push along with the magnitudes of the vector, since wrnech require force not a vector
             error_pos_mag = math.sqrt(error_pos[0]**2 + error_pos[1]**2 + error_pos[2]**2)
 
             error_rot_mag = math.sqrt(error_rot[0]**2 + error_rot[1]**2 + error_rot[2]**2)
@@ -696,12 +816,13 @@ class UserTemplate:
             if (error_pos_mag < self.pos_tolerance and error_rot_mag < self.rot_tolerance and velocity_n < self.velocity_tolerance and angular_velocity_n < self.angular_velocity_tolerance):
                 return True
 
-            #idk what the hell this is for. ig i might need it??????? im kms    
+            #make sure to stop. idk if helps   
             #self.__wrench_it(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
             self.__move_bot(target)
 
             o = self.current_orientation
 
+            #for debuggin
             rospy.loginfo(
                 'NAV p=%s q=%s | TARGET p=%s q=%s | POS ERR=%s | ROT ERR=%s',
                 [self.current_position.x, self.current_position.y, self.current_position.z],
@@ -727,7 +848,7 @@ class UserTemplate:
                 return
 
             '''
-            self.__probe()                  # TEMP
+            self.__probe_caps()                  # TEMP
             self.__notify_mission_finished()
             return  
             '''
