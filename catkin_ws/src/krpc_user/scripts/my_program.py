@@ -3,6 +3,7 @@
 import json
 import math
 import itertools
+import threading
 import rospy
 import actionlib
 from geometry_msgs.msg import WrenchStamped
@@ -47,6 +48,24 @@ class UserTemplate:
 
         self.__started = False
         self.__action_active = False
+        self.stop_requested = False
+        self.stop_lock = threading.Lock()
+        self.__checkpoint_action_active = False
+
+        #NEED MORE RIGOR WHEN TREATING TAGRETS AS PASSED
+        self.mission_start_time = None
+        self.mission_time_limit = 300.0
+
+        self.checkpoint_hold_duration = 1.0
+        self.checkpoint_hold_timeout = 15.0
+        self.checkpoint_action_timeout = 5.0
+
+        self.camera_offset_body = [0.14, 0.0, 0.0]
+
+        self.expected_checkpoint_ids = set()
+        self.passed_checkpoint_ids = set()
+        self.goalpoint_id = None
+
         rospy.set_param('/ib2_user/ready', True)
 
     def __status_callback(self, msg):
@@ -56,8 +75,24 @@ class UserTemplate:
 
     def __notify_mission_start(self):
         rospy.wait_for_service('/event/mission_start')
+
+        # timestamp the request, not the time spent waiting for the service
+        request_time = rospy.get_time()
         res = self.__mission_start()
-        rospy.loginfo('mission_start result: success=%s message=%s', res.success, res.message)
+
+        if res.success:
+            self.mission_start_time = request_time
+            rospy.loginfo(
+                'local mission timer anchored at %.3f',
+                self.mission_start_time
+            )
+        else:
+            self.mission_start_time = None
+
+        rospy.loginfo(
+            'mission_start result: success=%s message=%s',
+            res.success, res.message
+        )
         return res.success
 
     def __notify_mission_finished(self):
@@ -66,6 +101,8 @@ class UserTemplate:
         rospy.loginfo('mission_finished result: success=%s message=%s', res.success, res.message)
         return res.success
 
+    #does not include my scoring band aware method
+    '''
     def __notify_checkpoint_passed(self, target):
         checkpoint_id = target['checkpoint_id']
         rospy.loginfo('notify checkpoint_id=%d passed', checkpoint_id)
@@ -90,6 +127,64 @@ class UserTemplate:
         if rospy.is_shutdown():
             self.__checkpoint_client.cancel_goal()
             rospy.logwarn('checkpoint_passed action cancelled by node shutdown')
+        return False
+    '''
+
+    def __notify_checkpoint_passed(self, target):
+        checkpoint_id = target['checkpoint_id']
+
+        # require one continuous second inside all scoring conditions
+        if not self.__wait_for_checkpoint_window(target):
+            rospy.logwarn('CP %d failed local scoring pre-check', checkpoint_id)
+            return False
+
+        if not self.__checkpoint_client.wait_for_server(rospy.Duration(5.0)):
+            rospy.logerr('checkpoint_passed action server unavailable')
+            return False
+
+        rospy.loginfo('requesting checkpoint judgment for CP %d', checkpoint_id)
+
+        goal = CheckpointPassedGoal()
+        goal.checkpoint_id = checkpoint_id
+        self.__checkpoint_client.send_goal(goal)
+
+        start = rospy.get_time()
+
+        while not rospy.is_shutdown():
+
+            # keep the robot stable while the judge evaluates it
+            self.__move_bot(target)
+
+            if self.__checkpoint_client.wait_for_result(rospy.Duration(0.05)):
+                result = self.__checkpoint_client.get_result()
+
+                if result is None:
+                    rospy.logerr('CP %d returned an empty result', checkpoint_id)
+                    return False
+
+                rospy.loginfo(
+                    'CP %d judge result: success=%s message=%s',
+                    checkpoint_id, result.success, result.message
+                )
+
+                return result.success
+
+            if (rospy.get_time() - start > self.checkpoint_action_timeout or
+                self.__mission_time_remaining() <= 0.0):
+                break
+
+        self.__checkpoint_client.cancel_goal()
+
+        stopped = self.__checkpoint_client.wait_for_result(
+            rospy.Duration(2.0)
+        )
+
+        if not stopped:
+            rospy.logerr('CP %d action did not confirm cancellation', checkpoint_id)
+        else:
+            rospy.logwarn('CP %d checkpoint judgment timed out and was cancelled',
+                        checkpoint_id)
+
         return False
 
     def __get_checkpoint_id(self, checkpoint):
@@ -179,6 +274,254 @@ class UserTemplate:
         finally:
             self.__action_active = False
 
+    #mine: to check what level was acheived when trget reached, as in how close to the g spot
+    def __get_band_level(self, value, bands, limit_key):
+        level = 0
+
+        try:
+            for band in bands:
+                limit = float(band[limit_key])
+                band_level = int(band['level'])
+
+                if value <= limit:
+                    level = max(level, band_level)
+
+        except (KeyError, TypeError, ValueError):
+            return 0
+
+        return level
+
+    #mine: caluclate at target
+    def __calculate_checkpoint_metrics(self, target):
+        if (self.current_position is None or
+            self.current_orientation is None or
+            self.current_velocity is None or
+            self.current_angular_velocity is None or
+            self.last_nav_time is None):
+            return None
+
+        if rospy.get_time() - self.last_nav_time > 0.5:
+            return None
+
+        p = self.current_position
+        o = self.current_orientation
+
+        q_current = [o.x, o.y, o.z, o.w]
+
+        # 1. position error
+        position_error = math.sqrt(sum(
+            (target['position'][i] - [p.x, p.y, p.z][i])**2
+            for i in range(3)
+        ))
+
+        position_level = self.__get_band_level(
+            position_error, target['score_bands'], 'radius'
+        )
+
+        # 2. camera centering
+        # camera optical axis is body +X
+        camera_axis = self.__rotate_vector(q_current, [1.0, 0.0, 0.0])
+
+        # account for the camera's 0.14m mounting offset
+        camera_offset = self.__rotate_vector(
+            q_current, self.camera_offset_body
+        )
+
+        camera_origin = [
+            p.x + camera_offset[0],
+            p.y + camera_offset[1],
+            p.z + camera_offset[2]
+        ]
+
+        marker_ray = [
+            target['marker_position'][i] - camera_origin[i]
+            for i in range(3)
+        ]
+
+        ray_norm = math.sqrt(sum(v*v for v in marker_ray))
+        axis_norm = math.sqrt(sum(v*v for v in camera_axis))
+
+        if ray_norm < 1e-8 or axis_norm < 1e-8:
+            return None
+
+        dot = sum(
+            camera_axis[i] * marker_ray[i]
+            for i in range(3)
+        ) / (axis_norm * ray_norm)
+
+        dot = max(-1.0, min(1.0, dot))
+        centering_error = math.degrees(math.acos(dot))
+
+        centering_level = self.__get_band_level(
+            centering_error, target['centering_bands'], 'angle'
+        )
+
+        # 3. rotation about the camera line of sight (body +X)
+        q_target = target['quaternion']
+
+        q_error = self.__multiply_quats(
+            [-q_current[0], -q_current[1],
+            -q_current[2], q_current[3]],
+            q_target
+        )
+
+        q_norm = math.sqrt(sum(v*v for v in q_error))
+
+        if q_norm < 1e-8:
+            return None
+
+        q_error = [v / q_norm for v in q_error]
+
+        if q_error[3] < 0.0:
+            q_error = [-v for v in q_error]
+
+        # extract the quaternion twist about the camera's X axis
+        twist_norm = math.sqrt(q_error[0]**2 + q_error[3]**2)
+
+        if twist_norm < 1e-8:
+            roll_error = 180.0
+        else:
+            twist_x = q_error[0] / twist_norm
+            twist_w = q_error[3] / twist_norm
+
+            roll_angle = 2.0 * math.atan2(twist_x, twist_w)
+            roll_angle = (roll_angle + math.pi) % (2.0 * math.pi) - math.pi
+
+            roll_error = abs(math.degrees(roll_angle))
+
+        roll_level = self.__get_band_level(
+            roll_error, target['roll_bands'], 'angle'
+        )
+
+        # stability
+        v = self.current_velocity
+        w = self.current_angular_velocity
+
+        linear_speed = math.sqrt(v.x**2 + v.y**2 + v.z**2)
+        angular_speed = math.sqrt(w.x**2 + w.y**2 + w.z**2)
+
+        overall_level = min(
+            position_level,
+            centering_level,
+            roll_level
+        )
+
+        return {
+        'position_error': position_error,
+        'centering_error': centering_error,
+        'roll_error': roll_error,
+        'position_level': position_level,
+        'centering_level': centering_level,
+        'roll_level': roll_level,
+        'overall_level': overall_level,
+        'linear_speed': linear_speed,
+        'angular_speed': angular_speed
+    }
+
+    #mine: im not sure if what we doing so far counts, cuz we supposed to hover for a sec. this makes sure of that
+    #tho will leave unimplemented for now unles current method is insufficient
+    def __wait_for_checkpoint_window(self, target):
+        start = rospy.get_time()
+        qualified_since = None
+        last_metrics = None
+
+        rate = rospy.Rate(20)
+
+        while not rospy.is_shutdown():
+
+            #stop means stop
+            if self.stop_requested:
+                rospy.logwarn(
+                    'CP %d scoring hold interrupted by stop request',
+                    target['checkpoint_id']
+                )
+                return False
+
+            now = rospy.get_time()
+
+            if self.__mission_time_remaining() <= 0.0:
+                rospy.logwarn('Mission time expired during CP %d',
+                            target['checkpoint_id'])
+                return False
+
+            if now - start > self.checkpoint_hold_timeout:
+                rospy.logwarn('CP %d could not maintain scoring conditions',
+                            target['checkpoint_id'])
+
+                if last_metrics is not None:
+                    rospy.logwarn(
+                        'Last CP metrics: position=%.3f centering=%.2f '
+                        'roll=%.2f levels=%d/%d/%d',
+                        last_metrics['position_error'],
+                        last_metrics['centering_error'],
+                        last_metrics['roll_error'],
+                        last_metrics['position_level'],
+                        last_metrics['centering_level'],
+                        last_metrics['roll_level']
+                    )
+
+                return False
+
+            metrics = self.__calculate_checkpoint_metrics(target)
+
+            if metrics is not None:
+                last_metrics = metrics
+
+                # keep correcting the pose while the one-second timer runs
+                self.__move_bot(target)
+
+                qualified = (
+                    metrics['overall_level'] >= 1 and
+                    metrics['linear_speed'] < self.velocity_tolerance and
+                    metrics['angular_speed'] < self.angular_velocity_tolerance
+                )
+
+                if qualified:
+                    if qualified_since is None:
+                        qualified_since = now
+
+                    held_time = now - qualified_since
+
+                    rospy.loginfo_throttle(
+                        0.5,
+                        'CP %d | HOLD %.2f/%.2fs | LEVEL %d | '
+                        'POS %.3f | CENTER %.2f deg | ROLL %.2f deg',
+                        target['checkpoint_id'],
+                        held_time,
+                        self.checkpoint_hold_duration,
+                        metrics['overall_level'],
+                        metrics['position_error'],
+                        metrics['centering_error'],
+                        metrics['roll_error']
+                    )
+
+                    if held_time >= self.checkpoint_hold_duration:
+                        rospy.loginfo(
+                            'CP %d maintained scoring conditions for %.2f seconds '
+                            '(predicted Lv%d)',
+                            target['checkpoint_id'],
+                            held_time,
+                            metrics['overall_level']
+                        )
+                        return True
+
+                else:
+                    # any failed condition resets the one-second timer
+                    qualified_since = None
+
+            else:
+                qualified_since = None
+
+            rate.sleep()
+
+        return False
+
+    def __mission_time_remaining(self):
+        if self.mission_start_time is None:
+            return self.mission_time_limit
+
+        elapsed = rospy.get_time() - self.mission_start_time
+        return max(0.0, self.mission_time_limit - elapsed)
 #==============================PATHFINDING=================================================
 
     '''
@@ -225,9 +568,13 @@ class UserTemplate:
                     rospy.logwarn('Invalid checkpoint position format')
                     return [], None
 
+                #the assumption so far is that we reach target dead on always. no way that happen irl
+                #now we pay attention to the scoring bands
+
+                '''
                 quaternion = [0.0, 0.0, 0.0, 1.0]
                 attitude = checkpoint.get('attitude')
-
+                
                 if isinstance(attitude, dict):
                     attitude_quaternion = attitude.get('quaternion')
                     if isinstance(attitude_quaternion, list) and len(attitude_quaternion) >= 4:
@@ -238,6 +585,48 @@ class UserTemplate:
                     'position': [float(position[0]), float(position[1]), float(position[2])],
                     'quaternion': [float(quaternion[0]), float(quaternion[1]), float(quaternion[2]), float(quaternion[3])],
                 }
+                targets.append(target)
+                '''
+                attitude = checkpoint.get('attitude')
+                marker_pose = checkpoint.get('marker_pose')
+
+                if not isinstance(attitude, dict) or not isinstance(marker_pose, dict):
+                    rospy.logerr('Missing attitude or marker_pose for CP %s',
+                                self.__get_checkpoint_id(checkpoint))
+                    return [], None
+
+                quaternion = attitude.get('quaternion')
+                marker_position = marker_pose.get('position')
+
+                score_bands = checkpoint.get('score_bands')
+                centering_bands = attitude.get('centering_bands')
+                roll_bands = attitude.get('roll_bands')
+
+                if not (isinstance(quaternion, list) and len(quaternion) >= 4):
+                    rospy.logerr('Invalid target quaternion')
+                    return [], None
+
+                if not (isinstance(marker_position, list) and len(marker_position) >= 3):
+                    rospy.logerr('Invalid marker position')
+                    return [], None
+
+                if not all(isinstance(b, list) and len(b) > 0 for b in (score_bands, centering_bands, roll_bands)):
+                    rospy.logerr('Missing checkpoint scoring bands')
+                    return [], None
+
+                target = {
+                    'checkpoint_id': self.__get_checkpoint_id(checkpoint),
+                    'position': [float(position[0]), float(position[1]), float(position[2])],
+                    'quaternion': [float(quaternion[0]), float(quaternion[1]),
+                                float(quaternion[2]), float(quaternion[3])],
+                    'marker_position': [float(marker_position[0]),
+                                        float(marker_position[1]),
+                                        float(marker_position[2])],
+                    'score_bands': score_bands,
+                    'centering_bands': centering_bands,
+                    'roll_bands': roll_bands
+                }
+
                 targets.append(target)
             return targets, goalpoint_id
 
@@ -344,10 +733,36 @@ class UserTemplate:
 
         return best_order
 
+    #I AM NOT SURE IF THE ACTUAL WEBSIM USES THE SAME JSON LAYOUT. IF IT DONT NOW WELL KNOW
     def __determine_route(self):
         targets, goal_id = self.__get_checkpoint_targets()
         if not targets:
             return []
+
+        #store the checkpoint list for mission completion checks
+        self.expected_checkpoint_ids = {
+            t['checkpoint_id'] for t in targets
+        }
+
+        #store and validate the goalpoint
+        if goal_id is None:
+            rospy.logerr('GoalPoint ID missing from checkpoint payload')
+            return []
+
+        try:
+            goal_id = int(goal_id)
+        except (TypeError, ValueError):
+            rospy.logerr('Invalid GoalPoint ID: %s', goal_id)
+            return []
+
+        if goal_id not in self.expected_checkpoint_ids:
+            rospy.logerr(
+                'GoalPoint %s is not in checkpoint list: %s',
+                goal_id, sorted(self.expected_checkpoint_ids)
+            )
+            return []
+
+        self.goalpoint_id = goal_id
 
         goal = None
         others = []
@@ -567,24 +982,25 @@ class UserTemplate:
 
     #this function is for publishing the force and torque to the ball
     def __wrench_it(self, fx, fy, fz, tx, ty, tz):
-        wrench = WrenchStamped()
+        with self.stop_lock:
+            #NEW: the rule encluded something about stopping after completion. this here to make sure it dont
+            if self.stop_requested:
+                fx = fy = fz = 0.0
+                tx = ty = tz = 0.0
 
-        wrench.header.stamp = rospy.Time.now()
-        wrench.header.frame_id = "body"
+            wrench = WrenchStamped()
+            wrench.header.stamp = rospy.Time.now()
+            wrench.header.frame_id = "body"
 
-        wrench.wrench.force.x = fx
-        wrench.wrench.force.y = fy
-        wrench.wrench.force.z = fz
+            wrench.wrench.force.x = fx
+            wrench.wrench.force.y = fy
+            wrench.wrench.force.z = fz
 
-        #rospy.loginfo('force published = [fx = %.4f, fy = %.4f, fz = %.4f', fx, fy, fz)
+            wrench.wrench.torque.x = tx
+            wrench.wrench.torque.y = ty
+            wrench.wrench.torque.z = tz
 
-        wrench.wrench.torque.x = tx
-        wrench.wrench.torque.y = ty
-        wrench.wrench.torque.z = tz
-
-        #rospy.loginfo('torque published = [tx = %.4f, ty = %.4f, tz = %.4f', tx, ty, tz)
-        
-        self.wrench_pub.publish(wrench)
+            self.wrench_pub.publish(wrench)
 
     def __force_clamp(self, val):
 
@@ -791,6 +1207,11 @@ class UserTemplate:
 
         while not rospy.is_shutdown():
 
+            #stop when asked to stop
+            if self.stop_requested:
+                rospy.logwarn('Movement stopped by stop request')
+                return False
+
             #maybe causing problem, maybe not idk
             if self.current_position == None:
                 rate.sleep()
@@ -837,40 +1258,101 @@ class UserTemplate:
 
         return False
 
-
+    
 
 #==========================================================================================
 
-
     def __run_user_flow(self, msg):
         try:
+            self.mission_start_time = None
+            self.passed_checkpoint_ids.clear()
+
             if not self.__notify_mission_start():
+                rospy.logerr('Mission start notification failed')
                 return
 
-            '''
-            self.__probe_caps()                  # TEMP
-            self.__notify_mission_finished()
-            return  
-            '''
+            # wait for valid navigation before planning the route
+            nav_start = rospy.get_time()
+
+            while self.current_position is None or self.last_nav_time is None:
+                if rospy.get_time() - nav_start > 5.0:
+                    rospy.logerr('Navigation data unavailable; aborting mission')
+                    return
+
+                if self.__mission_time_remaining() <= 0.0:
+                    return
+
+                rospy.sleep(0.05)
 
             route = self.__determine_route()
 
             if not route:
-                rospy.logerr("Route generation failed")
+                rospy.logerr('Route generation failed')
                 return
 
-            for checkpoint_target in route:
-                if not self.__move_to_checkpoint_faster(checkpoint_target):
-                #if not self.__move_to_checkpoint(checkpoint_target):
-                    rospy.logwarn('no bueno at %d, trying anyway', checkpoint_target['checkpoint_id'])
-                if not self.__notify_checkpoint_passed(checkpoint_target):
-                    rospy.logwarn('checkpoint %d not passed', checkpoint_target['checkpoint_id'])
+            rospy.loginfo('Expected checkpoints: %s',
+                        sorted(self.expected_checkpoint_ids))
 
-            if not rospy.is_shutdown():
-                self.__notify_mission_finished()
+            for target in route:
+                checkpoint_id = target['checkpoint_id']
+
+                if self.__mission_time_remaining() <= 0.0:
+                    rospy.logerr('Mission time expired before CP %d', checkpoint_id)
+                    return
+
+                # movement must succeed before checkpoint judgment
+                if not self.__move_to_checkpoint_faster(target):
+                    rospy.logerr('Movement to CP %d failed; aborting route',
+                                checkpoint_id)
+                    return
+
+                # includes the one-second scoring qualification and judge action
+                if not self.__notify_checkpoint_passed(target):
+                    rospy.logerr('CP %d was not successfully passed; aborting route',
+                                checkpoint_id)
+                    return
+
+                self.passed_checkpoint_ids.add(checkpoint_id)
+
+                rospy.loginfo(
+                    'Checkpoint progress: %d/%d',
+                    len(self.passed_checkpoint_ids),
+                    len(self.expected_checkpoint_ids)
+                )
+
+            missing = (
+                self.expected_checkpoint_ids -
+                self.passed_checkpoint_ids
+            )
+
+            if missing:
+                rospy.logerr('Mission incomplete; unpassed checkpoints: %s',
+                            sorted(missing))
+                return
+
+            if self.goalpoint_id not in self.passed_checkpoint_ids:
+                rospy.logerr('GoalPoint %s has not been successfully passed',
+                            self.goalpoint_id)
+                return
+
+            if self.__mission_time_remaining() <= 0.0:
+                rospy.logerr('No time remaining for mission completion report')
+                return
+
+            # only report after every checkpoint, including the goal, has passed
+            if not self.__notify_mission_finished():
+                rospy.logerr('Mission completion report was rejected')
+                return
+
+            rospy.loginfo(
+                'MISSION SUCCESS: all %d checkpoints passed; '
+                'mission completion report accepted',
+                len(self.passed_checkpoint_ids)
+            )
+
         except Exception as exc:
             rospy.logerr('user flow failed: %s', exc)
-
+ 
     def __callback_start(self, msg):
         if self.__started:
             rospy.logwarn('start callback is already processed')
@@ -882,14 +1364,55 @@ class UserTemplate:
 
     def __stop_processing(self, request):
         try:
-            if self.__action_active:
+            #theres already a bit in the wrench_it function that prevents wrenching if values not zero
+            #but oh well y not both
+            with self.stop_lock:
+                self.stop_requested = True
+                command_active = self.__action_active
+                checkpoint_active = self.__checkpoint_action_active
+
+            if command_active:
                 self.__command.cancel_goal()
-            rospy.loginfo('finish processing')
-            return StopProcessingUserNodeResponse(result=StopProcessingUserNodeResponse.SUCCESS)
+
+            if checkpoint_active:
+                self.__checkpoint_client.cancel_goal()
+
+            self.__wrench_it(
+                0.0, 0.0, 0.0,
+                0.0, 0.0, 0.0
+            )
+
+            command_stopped = True
+            checkpoint_stopped = True
+
+            if command_active:
+                command_stopped = self.__command.wait_for_result(
+                    rospy.Duration(2.0)
+                )
+
+            if checkpoint_active:
+                checkpoint_stopped = self.__checkpoint_client.wait_for_result(
+                    rospy.Duration(2.0)
+                )
+
+            if not command_stopped or not checkpoint_stopped:
+                rospy.logerr('Could not confirm cancellation of all active actions')
+                return StopProcessingUserNodeResponse(
+                    result=StopProcessingUserNodeResponse.ERROR
+                )
+
+            rospy.loginfo('stop confirmed; wrench output is neutral')
+
+            return StopProcessingUserNodeResponse(
+                result=StopProcessingUserNodeResponse.SUCCESS
+            )
+
         except Exception as exc:
             rospy.logerr('stop processing failed: %s', exc)
-            return StopProcessingUserNodeResponse(result=StopProcessingUserNodeResponse.ERROR)
-
+            return StopProcessingUserNodeResponse(
+                result=StopProcessingUserNodeResponse.ERROR
+            )
+    
     def run(self):
         rospy.spin()
 
